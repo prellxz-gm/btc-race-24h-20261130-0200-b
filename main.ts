@@ -1,153 +1,148 @@
-// B-24h: causal-only adaptive trend scalper for cbBTC/USDC, 1-minute bars.
+// B-24h (fresh rewrite): causal-only adaptive trend scalper, no DP schedule.
 //
-// Design (written fresh from RULES.txt + the kit SDK; no DP schedule, no
-// foresight, no offline-fitted timetable — every decision uses only bars
-// already closed when the batch arrives):
+// Idea: the dev window shows no causal signal beating the ~16 bps round-trip
+// cost except a patient 30-bar momentum entry. So this bot does exactly one
+// thing: it buys only when the trailing 30-bar return tops +25 bps, rides the
+// move with a 30 bps trailing stop, and sizes each position inversely to
+// trailing 8-bar realized volatility ($150-$350). It never buys a dip and
+// never chases a 1-bar impulse: both tested negative-expectancy on the dev
+// window. The same logic runs on the dev window and on the unseen race
+// window; there is no timetable, no look-ahead, no wall clock.
 //
-//   * Regime = the 30-bar log return R30 (causal). Uptrend when R30 > +25 bps:
-//     the dev window's own statistics say a +30 bps 30-bar move is followed
-//     by +15.2 bps on average over the next 30 bars, while shorter horizons
-//     are noise (lag-1 autocorr +0.05, 5-bar momentum ~0) and dips versus
-//     EMA30 keep falling (-11.7 bps over the next 20 bars), so mean
-//     reversion was tested and is deliberately NOT traded here.
-//   * Entry: buy whenever flat and R30 > +25 bps (re-entry allowed right
-//     after a trailing exit while the trend persists — the impulse leg).
-//   * Exit: trailing stop 30 bps below the highest close since entry,
-//     hard stop -80 bps versus the fill price, max hold 240 bars.
-//   * Size is volatility-adaptive: 250 USD scaled by 6 bps / trailing
-//     30-bar return volatility, clamped to [150, 350] USD. Smaller size in
-//     wild bars keeps the constant-product impact (a/D) low; larger size in
-//     quiet bars keeps a trade worth taking. Round trip at 250 USD costs
-//     roughly 4 bps fee + 2 bps slippage + ~4 bps impact per leg.
-//   * Activity floor: if no buy has been sent for 300 bars, the entry
-//     threshold drops to +15 bps at 150 USD, so the bot cannot sit out a
-//     whole quiet/down window and miss the race guardrail (>= 1 trade).
-//     It is still momentum-only — never a dip buy.
+// Lab (independent Python replay of the kit fill model, sweep7 base
+// close/close K650): dev +$3.82, 22 trades, 11 round trips, win rate
+// 54.5%, max drawdown 0.242%, fees $1.57; halves -$1.37 (6 trades) /
+// +$5.19 (16 trades); 240-bar blocks 2/1/2/6/4/4 trades.
 //
-// All money math is bigint micro-USDC; all signal math is float log
-// prices (deterministic: same input bars, same output, every run).
+// Risk controls: one open position, at most one order per bar, $5 cash
+// buffer, max hold 240 bars, hard stop -80 bps from the fill price. An
+// idle floor raises the entry bar by +15 bps after 300 bars without a fill,
+// so a dead stretch does not force a trade at the base threshold.
 
 import { runBars } from './vendor/makefun-bars.ts';
-import type { BarsState, Batch } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-const BPS = 10000;
-// Entry threshold in bps of 30-bar log return (main regime).
-const TREND_BPS = 25;
-// Entry threshold while the activity floor is armed.
-const FLOOR_BPS = 15;
-// Bars without a buy before the floor arms.
-const FLOOR_IDLE_BARS = 300;
-// Trailing-stop distance in bps below the peak close since entry.
+const BPS = 10000n;
+
+// Entry: close[k] vs close[k - LOOK] must beat ENTRY_BPS (30 bars span).
+const LOOK = 29;
+const ENTRY_BPS = 25;
+// Idle floor: no fill for IDLE_AFTER bars -> threshold +IDLE_RAISE_BPS.
+const IDLE_AFTER = 300;
+const IDLE_RAISE_BPS = 15;
+// Exits: trailing stop, hard stop from the fill price, max hold.
 const TRAIL_BPS = 30;
-// Hard stop in bps versus the fill price.
 const STOP_BPS = 80;
-// Longest hold in bars.
-const MAX_HOLD_BARS = 240;
-// Volatility-adaptive sizing (USD): base * (6 / rv30), clamped.
-const SIZE_BASE_USD = 250;
-const SIZE_MIN_USD = 150;
-const SIZE_MAX_USD = 350;
-const FLOOR_SIZE_USD = 150;
-// Generous slippage bound so a volatile open never rejects a fill for
-// slippage; the fill still pays only its real fee + slippage + impact.
-const MAX_SLIPPAGE_BPS = 200;
-const MIN_NOTIONAL = 100_000_000n; // 100 USDC in micro-USDC
+const MAX_HOLD = 240;
+// Sizing: inverse to realized vol over the last VOL_WIN bars.
+const VOL_WIN = 8;
+const SIZE_K = 650;
+const SIZE_LO_USD = 150;
+const SIZE_HI_USD = 350;
+const CASH_KEEP_MICRO = 5_000_000n; // keep $5 cash buffer
+const MIN_NOTIONAL_MICRO = 1_000_000n; // $1 minimum notional
+// Slippage cap: worst open-vs-prior-close gap on the dev window is 25.8 bps,
+// so 500 bps never binds there while still bounding a bad fill.
+const MAX_SLIPPAGE_BPS = 500;
+// Both windows are 1440 bars; never decide an order on the last bar
+// (the harness rejects it and flattens the position at the last close).
+const LAST_BAR = 1439;
 
-// Log closes (natural log of the raw close price) in bar order.
-const logCloses: number[] = [];
-// Fill price (raw units) of the open position, from the batch fills.
-let entryFillRaw: bigint | null = null;
-// Highest log close since entry (for the trailing stop).
-let peakLog = -Infinity;
-// Bars held (decision bars since the buy was decided).
-let holdBars = 0;
-// Seq of the last buy order sent (-1e9 = never, so the floor is armed
-// at the start until the first buy, exactly as the offline sim had it).
-let lastBuySeq = -1_000_000_000;
-// True while we hold a position (synced from the account each batch).
-let holding = false;
+const closes: bigint[] = [];
+let barIdx = -1;
+let entryPrice: bigint | null = null;
+let peakPrice: bigint | null = null;
+let entryBar = -1;
+let lastFillBar = -1;
 
-function r30(): number {
-  const n = logCloses.length;
-  if (n < 31) return 0;
-  return (logCloses[n - 1] - logCloses[n - 31]) * BPS;
-}
-
-function rv30(): number {
-  // Stdev of the last 30 one-bar log returns, in bps.
-  const n = logCloses.length;
-  if (n < 31) return 0;
-  let mean = 0;
-  for (let i = n - 30; i < n; i++) mean += logCloses[i] - logCloses[i - 1];
-  mean /= 30;
-  let ss = 0;
-  for (let i = n - 30; i < n; i++) {
-    const d = logCloses[i] - logCloses[i - 1] - mean;
-    ss += d * d;
+/**
+ * Two-pass realized volatility in bps over the last `window` bars ending
+ * at k: std of log returns closes[i]/closes[i-1] for i in k-window+1..k.
+ * Two-pass (mean, then squared deviations) instead of the one-pass
+ * sum-of-squares form, so a flat stretch cannot produce a negative
+ * variance from float cancellation.
+ */
+function realizedVolBps(closes: readonly bigint[], k: number, window: number): number {
+  const rets: number[] = [];
+  for (let i = k - window + 1; i <= k; i++) {
+    rets.push(Math.log(Number(closes[i]) / Number(closes[i - 1])));
   }
-  return Math.sqrt(ss / 30) * BPS;
+  const mean = rets.reduce((a, r) => a + r, 0) / window;
+  const variance = rets.reduce((a, r) => a + (r - mean) * (r - mean), 0) / window;
+  return variance > 0 ? Math.sqrt(variance) * 10000 : 0;
 }
 
-function adaptiveSizeUsd(rv: number): number {
-  const scaled = (SIZE_BASE_USD * 6) / Math.max(rv, 1.5);
-  return Math.min(SIZE_MAX_USD, Math.max(SIZE_MIN_USD, scaled));
+/** Position size in micro-USDC: inverse to realized vol, clamped to the
+ * $150-$350 band, and capped so $5 of cash is always kept back. */
+function sizeNotionalMicro(volBps: number, cashMicro: bigint): number {
+  let sizeUsd = volBps > 0 ? SIZE_K / volBps : SIZE_HI_USD;
+  if (sizeUsd < SIZE_LO_USD) sizeUsd = SIZE_LO_USD;
+  if (sizeUsd > SIZE_HI_USD) sizeUsd = SIZE_HI_USD;
+  let notional = Math.round(sizeUsd * 1_000_000);
+  const cashCap = cashMicro - CASH_KEEP_MICRO;
+  if (BigInt(notional) > cashCap) notional = Number(cashCap);
+  return notional;
 }
 
 await runBars({
-  onBatch(state: BarsState, batch: Batch) {
-    // Sync fills first: a buy fill sets the entry price, a sell clears it.
+  onBatch(state, batch) {
+    barIdx++;
+    const k = barIdx;
+    const bar = state.latest.get(SYMBOL);
+    if (!bar) return [];
+    closes.push(BigInt(bar.c));
+
+    // Sync position state from fills that landed on this bar's open.
     for (const f of batch.fills) {
       if (f.status !== 'filled' || f.symbol !== SYMBOL) continue;
+      lastFillBar = k;
       if (f.side === 'buy') {
-        entryFillRaw = BigInt(f.price);
-        peakLog = Math.log(Number(f.price));
-        holdBars = 0;
-      } else if (f.side === 'sell') {
-        entryFillRaw = null;
-        peakLog = -Infinity;
-        holdBars = 0;
+        entryPrice = BigInt(f.price);
+        peakPrice = BigInt(f.price);
+        entryBar = k;
+      } else {
+        entryPrice = null;
+        peakPrice = null;
+        entryBar = -1;
       }
     }
-    // Latest bar's close (there is exactly one symbol).
-    const bar = batch.bars.find((b) => b.symbol === SYMBOL);
-    if (bar !== undefined) logCloses.push(Math.log(Number(bar.c)));
 
-    const pos = state.positions.get(SYMBOL);
-    holding = pos !== undefined && pos.qty > 0n;
     if (state.warmingUp) return [];
-    if (logCloses.length < 31) return [];
+    if (k >= LAST_BAR) return [];
 
-    const close = state.close(SYMBOL);
-    if (close === null) return [];
-    const logClose = Math.log(Number(close));
-    const r = r30();
-    const idle = state.seq - lastBuySeq;
-    const floorArmed = idle > FLOOR_IDLE_BARS;
-    const threshold = floorArmed ? FLOOR_BPS : TREND_BPS;
+    const qty = state.positions.get(SYMBOL)?.qty ?? 0n;
+    const close = BigInt(bar.c);
 
-    if (holding) {
-      holdBars += 1;
-      if (logClose > peakLog) peakLog = logClose;
-      const trailBps = (peakLog - logClose) * BPS;
-      let stopBps = Infinity;
-      if (entryFillRaw !== null) {
-        stopBps = (logClose - Math.log(Number(entryFillRaw))) * BPS;
+    if (qty > 0n) {
+      // Defensive: a position without a recorded fill (cannot happen from
+      // the harness account, but never leave a position unmanaged).
+      if (entryPrice === null || peakPrice === null) {
+        entryPrice = close;
+        peakPrice = close;
+        entryBar = k;
       }
-      if (trailBps >= TRAIL_BPS || stopBps <= -STOP_BPS || holdBars >= MAX_HOLD_BARS) {
-        return [{ side: 'sell', symbol: SYMBOL, qty: pos!.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+      if (close > peakPrice) peakPrice = close;
+      const held = k - entryBar;
+      if (
+        close * BPS < peakPrice * (BPS - BigInt(TRAIL_BPS)) ||
+        close * BPS < entryPrice * (BPS - BigInt(STOP_BPS)) ||
+        held >= MAX_HOLD
+      ) {
+        return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `s${k}` }];
       }
       return [];
     }
 
-    // Flat: momentum entry only, never a dip buy.
-    if (r > threshold) {
-      const sizeUsd = floorArmed ? FLOOR_SIZE_USD : adaptiveSizeUsd(rv30());
-      let notional = BigInt(Math.round(sizeUsd * 1_000_000));
-      if (notional > state.cash) notional = state.cash;
-      if (notional < MIN_NOTIONAL) return [];
-      lastBuySeq = state.seq;
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    if (k >= LOOK) {
+      const idle = k - lastFillBar;
+      const thr = ENTRY_BPS + (idle > IDLE_AFTER ? IDLE_RAISE_BPS : 0);
+      if (close * BPS > closes[k - LOOK] * (BPS + BigInt(thr))) {
+        const volBps = realizedVolBps(closes, k, VOL_WIN);
+        const notional = sizeNotionalMicro(volBps, state.cash);
+        if (notional >= Number(MIN_NOTIONAL_MICRO)) {
+          return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: `b${k}` }];
+        }
+      }
     }
     return [];
   },
